@@ -1,0 +1,2 @@
+symbol,initial_capital,final_equity,total_profit,mean_hourly_return,std_hourly_return,sharpe_hourly,sharpe_annualized,n_hours
+BTC,10000.0,10110.375514079831,110.37551407983119,2.2147561019088658e-05,0.0006215498835864351,0.035632797308711474,3.3350470907954133,500

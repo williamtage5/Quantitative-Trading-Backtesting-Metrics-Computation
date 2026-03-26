@@ -1,0 +1,587 @@
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+
+@dataclass
+class OpenLot:
+    lot_id: int
+    symbol: str
+    entry_side: int  # +1 long, -1 short
+    entry_time: pd.Timestamp
+    entry_price: float
+    qty: float
+    entry_fee: float
+
+
+class Backtester:
+    def __init__(self, initial_capital: float, fee_rate: float) -> None:
+        self.initial_capital = float(initial_capital)
+        self.fee_rate = float(fee_rate)
+
+        self.cash = float(initial_capital)
+        self.position_qty = 0.0
+        self.total_fees_paid = 0.0
+        self.realized_pnl_gross = 0.0
+        self.realized_pnl_net = 0.0
+
+        self._next_lot_id = 1
+        self._trade_close_id = 1
+        self.open_longs: list[OpenLot] = []
+        self.open_shorts: list[OpenLot] = []
+
+        self.trade_log_rows: list[dict] = []
+        self.order_log_rows: list[dict] = []
+        self.equity_rows: list[dict] = []
+
+    def _new_lot_id(self) -> int:
+        lot_id = self._next_lot_id
+        self._next_lot_id += 1
+        return lot_id
+
+    def _new_trade_close_id(self) -> int:
+        trade_close_id = self._trade_close_id
+        self._trade_close_id += 1
+        return trade_close_id
+
+    def _record_closed_trade(
+        self,
+        lot: OpenLot,
+        close_qty: float,
+        exit_time: pd.Timestamp,
+        exit_price: float,
+        fee_entry_alloc: float,
+        fee_exit_alloc: float,
+        exit_reason: str,
+    ) -> None:
+        if lot.entry_side == 1:
+            pnl_gross = (exit_price - lot.entry_price) * close_qty
+        else:
+            pnl_gross = (lot.entry_price - exit_price) * close_qty
+        pnl_net = pnl_gross - fee_entry_alloc - fee_exit_alloc
+
+        self.realized_pnl_gross += pnl_gross
+        self.realized_pnl_net += pnl_net
+
+        self.trade_log_rows.append(
+            {
+                "trade_close_id": self._new_trade_close_id(),
+                "lot_id": lot.lot_id,
+                "symbol": lot.symbol,
+                "entry_side": lot.entry_side,
+                "entry_time": lot.entry_time,
+                "entry_price": lot.entry_price,
+                "exit_time": exit_time,
+                "exit_price": exit_price,
+                "quantity": close_qty,
+                "notional_entry": lot.entry_price * close_qty,
+                "notional_exit": exit_price * close_qty,
+                "fee_entry": fee_entry_alloc,
+                "fee_exit": fee_exit_alloc,
+                "fee_total": fee_entry_alloc + fee_exit_alloc,
+                "pnl_gross": pnl_gross,
+                "pnl_net": pnl_net,
+                "exit_reason": exit_reason,
+            }
+        )
+
+    def execute_order(
+        self,
+        timestamp: pd.Timestamp,
+        symbol: str,
+        side: int,
+        qty: float,
+        price: float,
+        order_source: str,
+    ) -> None:
+        side = int(side)
+        qty = float(qty)
+        price = float(price)
+        if side not in (-1, 1) or qty <= 0.0 or price <= 0.0:
+            return
+
+        order_notional = qty * price
+        order_fee_total = order_notional * self.fee_rate
+
+        remaining_qty = qty
+        opposite_lots = self.open_shorts if side == 1 else self.open_longs
+        own_lots = self.open_longs if side == 1 else self.open_shorts
+        exit_reason = "signal_execution" if order_source == "strategy" else "forced_close"
+
+        # Close opposite lots first (FIFO), then open new lot with residual quantity.
+        while remaining_qty > 1e-12 and opposite_lots:
+            lot = opposite_lots[0]
+            close_qty = min(remaining_qty, lot.qty)
+
+            fee_exit_alloc = order_fee_total * (close_qty / qty)
+            fee_entry_alloc = lot.entry_fee * (close_qty / lot.qty)
+            self._record_closed_trade(
+                lot=lot,
+                close_qty=close_qty,
+                exit_time=timestamp,
+                exit_price=price,
+                fee_entry_alloc=fee_entry_alloc,
+                fee_exit_alloc=fee_exit_alloc,
+                exit_reason=exit_reason,
+            )
+
+            lot.qty -= close_qty
+            lot.entry_fee -= fee_entry_alloc
+            remaining_qty -= close_qty
+
+            if lot.qty <= 1e-12:
+                opposite_lots.pop(0)
+
+        if remaining_qty > 1e-12:
+            fee_entry_alloc = order_fee_total * (remaining_qty / qty)
+            own_lots.append(
+                OpenLot(
+                    lot_id=self._new_lot_id(),
+                    symbol=symbol,
+                    entry_side=side,
+                    entry_time=timestamp,
+                    entry_price=price,
+                    qty=remaining_qty,
+                    entry_fee=fee_entry_alloc,
+                )
+            )
+
+        if side == 1:
+            self.cash -= order_notional + order_fee_total
+        else:
+            self.cash += order_notional - order_fee_total
+
+        self.position_qty += side * qty
+        if abs(self.position_qty) < 1e-12:
+            self.position_qty = 0.0
+
+        self.total_fees_paid += order_fee_total
+
+        self.order_log_rows.append(
+            {
+                "timestamp": timestamp,
+                "symbol": symbol,
+                "side": side,
+                "quantity": qty,
+                "trade_price_in_next_hour": price,
+                "notional": order_notional,
+                "fee": order_fee_total,
+                "position_qty_after": self.position_qty,
+                "cash_after": self.cash,
+                "order_source": order_source,
+            }
+        )
+
+    def mark_equity(self, timestamp: pd.Timestamp, close_price: float, symbol: str) -> None:
+        close_price = float(close_price)
+        position_value = self.position_qty * close_price
+        equity = self.cash + position_value
+        exposure = abs(position_value) / self.initial_capital
+
+        self.equity_rows.append(
+            {
+                "timestamp": timestamp,
+                "symbol": symbol,
+                "close_price": close_price,
+                "cash": self.cash,
+                "position_qty": self.position_qty,
+                "position_value": position_value,
+                "equity": equity,
+                "realized_pnl_gross": self.realized_pnl_gross,
+                "realized_pnl_net": self.realized_pnl_net,
+                "total_fees_paid": self.total_fees_paid,
+                "exposure": exposure,
+            }
+        )
+
+
+def build_orders(strategy_df: pd.DataFrame) -> dict[pd.Timestamp, list[dict]]:
+    valid = strategy_df.copy()
+    valid = valid[valid["side"].isin([-1, 1])]
+    valid = valid[valid["exec_time"].notna()]
+    valid = valid[valid["trade_price_in_next_hour"].notna()]
+    valid = valid[valid["quantity"] > 0]
+
+    orders_by_time: dict[pd.Timestamp, list[dict]] = defaultdict(list)
+    for row in valid.itertuples(index=False):
+        orders_by_time[row.exec_time].append(
+            {
+                "symbol": row.symbol,
+                "side": int(row.side),
+                "qty": float(row.quantity),
+                "price": float(row.trade_price_in_next_hour),
+            }
+        )
+    return orders_by_time
+
+
+def finalize_equity_curve(equity_df: pd.DataFrame) -> pd.DataFrame:
+    out = equity_df.copy()
+    out["equity_peak"] = out["equity"].cummax()
+    out["drawdown"] = (out["equity"] - out["equity_peak"]) / out["equity_peak"]
+    out["hourly_return"] = out["equity"].pct_change().fillna(0.0)
+    out["volatility_24h"] = out["hourly_return"].rolling(24, min_periods=2).std().fillna(0.0)
+    return out
+
+
+def create_figures(
+    equity_df: pd.DataFrame,
+    order_log_df: pd.DataFrame,
+    trade_log_df: pd.DataFrame,
+    figure_dir: Path,
+    symbol: str,
+) -> None:
+    figure_dir.mkdir(parents=True, exist_ok=True)
+
+    # Use unique timestamp series for clean plotting.
+    plot_df = equity_df.groupby("timestamp", as_index=False).last()
+    ts = plot_df["timestamp"]
+
+    marker_df = order_log_df.copy()
+    if not marker_df.empty:
+        marker_df = marker_df.merge(
+            plot_df[["timestamp", "equity", "drawdown"]],
+            on="timestamp",
+            how="left",
+        )
+    buy_points = marker_df[marker_df["side"] == 1] if not marker_df.empty else marker_df
+    sell_points = marker_df[marker_df["side"] == -1] if not marker_df.empty else marker_df
+
+    plt.figure(figsize=(10, 4.5))
+    plt.plot(ts, plot_df["equity"], linewidth=1.8, label="Equity")
+    if not buy_points.empty:
+        plt.scatter(
+            buy_points["timestamp"],
+            buy_points["equity"],
+            s=46,
+            marker="o",
+            c="#2E7D32",
+            edgecolors="black",
+            linewidths=1.0,
+            label="Buy Exec",
+            zorder=4,
+        )
+    if not sell_points.empty:
+        plt.scatter(
+            sell_points["timestamp"],
+            sell_points["equity"],
+            s=46,
+            marker="o",
+            c="#C62828",
+            edgecolors="black",
+            linewidths=1.0,
+            label="Sell Exec",
+            zorder=4,
+        )
+    plt.title(f"Equity Curve ({symbol})")
+    plt.xlabel("Time")
+    plt.ylabel("USD")
+    plt.grid(alpha=0.25)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(figure_dir / f"equity_curve_{symbol.lower()}.png", dpi=150)
+    plt.close()
+
+    fig, ax1 = plt.subplots(figsize=(10, 4.5))
+    ax1.plot(ts, plot_df["drawdown"], color="#C62828", linewidth=1.5, label="Drawdown")
+    if not buy_points.empty:
+        ax1.scatter(
+            buy_points["timestamp"],
+            buy_points["drawdown"],
+            s=42,
+            marker="o",
+            c="#2E7D32",
+            edgecolors="black",
+            linewidths=1.0,
+            label="Buy Exec",
+            zorder=4,
+        )
+    if not sell_points.empty:
+        ax1.scatter(
+            sell_points["timestamp"],
+            sell_points["drawdown"],
+            s=42,
+            marker="o",
+            c="#C62828",
+            edgecolors="black",
+            linewidths=1.0,
+            label="Sell Exec",
+            zorder=4,
+        )
+    ax1.set_title(f"Drawdown & Exposure ({symbol})")
+    ax1.set_xlabel("Time")
+    ax1.set_ylabel("Drawdown")
+    ax1.grid(alpha=0.25)
+
+    ax2 = ax1.twinx()
+    ax2.plot(ts, plot_df["exposure"], color="#1565C0", linewidth=1.2, label="Exposure")
+    ax2.set_ylabel("Exposure")
+
+    lines_1, labels_1 = ax1.get_legend_handles_labels()
+    lines_2, labels_2 = ax2.get_legend_handles_labels()
+    ax1.legend(lines_1 + lines_2, labels_1 + labels_2, loc="lower left")
+
+    fig.tight_layout()
+    fig.savefig(figure_dir / f"risk_tracking_{symbol.lower()}.png", dpi=150)
+    plt.close(fig)
+
+    plt.figure(figsize=(10, 4.5))
+    plt.plot(ts, plot_df["realized_pnl_gross"], linewidth=1.6, color="#EF6C00", label="Realized PnL Gross")
+    plt.plot(ts, plot_df["realized_pnl_net"], linewidth=1.6, color="#00897B", label="Realized PnL Net")
+    if not buy_points.empty:
+        buy_marks = buy_points.merge(
+            plot_df[["timestamp", "realized_pnl_net"]],
+            on="timestamp",
+            how="left",
+        )
+        plt.scatter(
+            buy_marks["timestamp"],
+            buy_marks["realized_pnl_net"],
+            s=42,
+            marker="o",
+            c="#2E7D32",
+            edgecolors="black",
+            linewidths=1.0,
+            label="Buy Exec",
+            zorder=4,
+        )
+    if not sell_points.empty:
+        sell_marks = sell_points.merge(
+            plot_df[["timestamp", "realized_pnl_net"]],
+            on="timestamp",
+            how="left",
+        )
+        plt.scatter(
+            sell_marks["timestamp"],
+            sell_marks["realized_pnl_net"],
+            s=42,
+            marker="o",
+            c="#C62828",
+            edgecolors="black",
+            linewidths=1.0,
+            label="Sell Exec",
+            zorder=4,
+        )
+    plt.title(f"Realized PnL Gross vs Net ({symbol})")
+    plt.xlabel("Time")
+    plt.ylabel("USD")
+    plt.grid(alpha=0.25)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(figure_dir / f"pnl_tracking_{symbol.lower()}.png", dpi=150)
+    plt.close()
+
+    if not trade_log_df.empty:
+        trades = trade_log_df.copy()
+        trades["exit_time"] = pd.to_datetime(trades["exit_time"])
+        trades = trades.sort_values(["exit_time", "trade_close_id"]).reset_index(drop=True)
+        trades["cum_pnl_net"] = trades["pnl_net"].cumsum()
+
+        plt.figure(figsize=(10, 4.5))
+        plt.plot(
+            trades["exit_time"],
+            trades["cum_pnl_net"],
+            linewidth=1.8,
+            color="#00695C",
+            label="Cumulative PnL Net",
+        )
+        plt.scatter(
+            trades["exit_time"],
+            trades["cum_pnl_net"],
+            s=34,
+            marker="o",
+            c="#00695C",
+            edgecolors="black",
+            linewidths=1.0,
+            zorder=4,
+        )
+        plt.title(f"Cumulative Net PnL by Closed Trades ({symbol})")
+        plt.xlabel("Exit Time")
+        plt.ylabel("USD")
+        plt.grid(alpha=0.25)
+        plt.legend()
+        plt.tight_layout()
+        plt.savefig(figure_dir / f"cum_pnl_net_{symbol.lower()}.png", dpi=150)
+        plt.close()
+
+        plt.figure(figsize=(10, 4.5))
+        bins = min(20, max(8, int(np.sqrt(len(trades)))))
+        plt.hist(
+            trades["pnl_net"],
+            bins=bins,
+            color="#3949AB",
+            alpha=0.85,
+            edgecolor="black",
+            linewidth=0.8,
+        )
+        plt.axvline(0.0, color="#C62828", linewidth=1.2, linestyle="--", label="Zero PnL")
+        plt.title(f"Per-Trade Net PnL Distribution ({symbol})")
+        plt.xlabel("PnL Net (USD)")
+        plt.ylabel("Trade Count")
+        plt.grid(alpha=0.2, axis="y")
+        plt.legend()
+        plt.tight_layout()
+        plt.savefig(figure_dir / f"pnl_net_distribution_{symbol.lower()}.png", dpi=150)
+        plt.close()
+
+
+def run_backtest(
+    ohlc_path: Path,
+    strategy_path: Path,
+    output_dir: Path,
+    figure_dir: Path,
+    initial_capital: float,
+    fee_rate: float,
+    force_close_at_end: bool,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    ohlc = pd.read_csv(ohlc_path, parse_dates=["datetime"])
+    strategy = pd.read_csv(strategy_path, parse_dates=["signal_time", "exec_time"])
+
+    ohlc = ohlc.sort_values("datetime").reset_index(drop=True)
+    strategy = strategy.sort_values("signal_time").reset_index(drop=True)
+
+    if ohlc.empty:
+        raise ValueError("OHLC data is empty.")
+    if strategy.empty:
+        raise ValueError("Strategy data is empty.")
+
+    symbol = str(ohlc.loc[0, "symbol"])
+    orders_by_time = build_orders(strategy)
+    bt = Backtester(initial_capital=initial_capital, fee_rate=fee_rate)
+
+    for bar in ohlc.itertuples(index=False):
+        timestamp = bar.datetime
+        if timestamp in orders_by_time:
+            for od in orders_by_time[timestamp]:
+                bt.execute_order(
+                    timestamp=timestamp,
+                    symbol=od["symbol"],
+                    side=od["side"],
+                    qty=od["qty"],
+                    price=od["price"],
+                    order_source="strategy",
+                )
+        bt.mark_equity(timestamp=timestamp, close_price=bar.close, symbol=symbol)
+
+    if force_close_at_end and abs(bt.position_qty) > 1e-12:
+        last_ts = ohlc.iloc[-1]["datetime"]
+        last_symbol = str(ohlc.iloc[-1]["symbol"])
+        last_close = float(ohlc.iloc[-1]["close"])
+        close_side = -1 if bt.position_qty > 0 else 1
+        close_qty = abs(bt.position_qty)
+        bt.execute_order(
+            timestamp=last_ts,
+            symbol=last_symbol,
+            side=close_side,
+            qty=close_qty,
+            price=last_close,
+            order_source="force_close",
+        )
+        bt.mark_equity(timestamp=last_ts, close_price=last_close, symbol=last_symbol)
+
+    trade_log = pd.DataFrame(bt.trade_log_rows)
+    order_log = pd.DataFrame(bt.order_log_rows)
+    equity_curve = pd.DataFrame(bt.equity_rows)
+    equity_curve = finalize_equity_curve(equity_curve)
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    trade_log_path = output_dir / f"trade_log_{symbol.lower()}.csv"
+    order_log_path = output_dir / f"order_executions_{symbol.lower()}.csv"
+    equity_path = output_dir / f"equity_curve_{symbol.lower()}.csv"
+
+    if trade_log.empty:
+        trade_log = pd.DataFrame(
+            columns=[
+                "trade_close_id",
+                "lot_id",
+                "symbol",
+                "entry_side",
+                "entry_time",
+                "entry_price",
+                "exit_time",
+                "exit_price",
+                "quantity",
+                "notional_entry",
+                "notional_exit",
+                "fee_entry",
+                "fee_exit",
+                "fee_total",
+                "pnl_gross",
+                "pnl_net",
+                "exit_reason",
+            ]
+        )
+
+    trade_log.to_csv(trade_log_path, index=False)
+    order_log.to_csv(order_log_path, index=False)
+    equity_curve.to_csv(equity_path, index=False)
+
+    create_figures(
+        equity_df=equity_curve,
+        order_log_df=order_log,
+        trade_log_df=trade_log,
+        figure_dir=figure_dir,
+        symbol=symbol,
+    )
+    return trade_log, order_log, equity_curve
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run backtest and build monitoring outputs.")
+    parser.add_argument(
+        "--ohlc-path",
+        type=str,
+        default=str(Path("data") / "sample_data" / "ohlc_hourly_btc.csv"),
+    )
+    parser.add_argument(
+        "--strategy-path",
+        type=str,
+        default=str(Path("data") / "sample_data" / "strategy_trades_btc.csv"),
+    )
+    parser.add_argument("--initial-capital", type=float, default=10000.0)
+    parser.add_argument("--fee-rate", type=float, default=0.0002)
+    parser.add_argument(
+        "--force-close-at-end",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=str,
+        default=str(Path("data") / "Trade_analysis"),
+    )
+    parser.add_argument(
+        "--figure-dir",
+        type=str,
+        default=str(Path("monitor") / "Figure"),
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+
+    trade_log, order_log, equity_curve = run_backtest(
+        ohlc_path=Path(args.ohlc_path),
+        strategy_path=Path(args.strategy_path),
+        output_dir=Path(args.output_dir),
+        figure_dir=Path(args.figure_dir),
+        initial_capital=args.initial_capital,
+        fee_rate=args.fee_rate,
+        force_close_at_end=args.force_close_at_end,
+    )
+
+    print(f"Trade log rows: {len(trade_log)}")
+    print(f"Order executions rows: {len(order_log)}")
+    print(f"Equity curve rows: {len(equity_curve)}")
+
+
+if __name__ == "__main__":
+    main()
