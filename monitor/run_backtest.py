@@ -9,6 +9,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+EPS = 1e-12
+
 
 @dataclass
 class OpenLot:
@@ -22,20 +24,30 @@ class OpenLot:
 
 
 class Backtester:
-    def __init__(self, initial_capital: float, fee_rate: float) -> None:
+    def __init__(
+        self,
+        initial_capital: float,
+        fee_rate: float,
+        position_limit_notional: float,
+        equity_symbol_label: str,
+    ) -> None:
         self.initial_capital = float(initial_capital)
         self.fee_rate = float(fee_rate)
+        self.position_limit_notional = float(position_limit_notional)
+        self.equity_symbol_label = str(equity_symbol_label)
 
         self.cash = float(initial_capital)
-        self.position_qty = 0.0
+        self.position_qty_by_symbol: dict[str, float] = defaultdict(float)
+        self.last_close_by_symbol: dict[str, float] = {}
+
         self.total_fees_paid = 0.0
         self.realized_pnl_gross = 0.0
         self.realized_pnl_net = 0.0
 
         self._next_lot_id = 1
         self._trade_close_id = 1
-        self.open_longs: list[OpenLot] = []
-        self.open_shorts: list[OpenLot] = []
+        self.open_longs_by_symbol: dict[str, list[OpenLot]] = defaultdict(list)
+        self.open_shorts_by_symbol: dict[str, list[OpenLot]] = defaultdict(list)
 
         self.trade_log_rows: list[dict] = []
         self.order_log_rows: list[dict] = []
@@ -100,27 +112,81 @@ class Backtester:
         qty: float,
         price: float,
         order_source: str,
-    ) -> None:
+        is_opening: bool,
+    ) -> float:
         side = int(side)
-        qty = float(qty)
+        requested_qty = float(qty)
         price = float(price)
-        if side not in (-1, 1) or qty <= 0.0 or price <= 0.0:
-            return
 
-        order_notional = qty * price
+        if side not in (-1, 1) or requested_qty <= 0.0 or price <= 0.0:
+            return 0.0
+
+        current_qty = float(self.position_qty_by_symbol.get(symbol, 0.0))
+        executable_qty = requested_qty
+        clip_reasons: list[str] = []
+
+        if is_opening:
+            max_abs_qty = self.position_limit_notional / price
+            if side == 1:
+                max_by_cash = max(self.cash, 0.0) / (price * (1.0 + self.fee_rate))
+                max_by_position = max(0.0, max_abs_qty - current_qty)
+            else:
+                max_by_cash = max(self.cash, 0.0) / price
+                max_by_position = max(0.0, current_qty + max_abs_qty)
+
+            if max_by_cash + EPS < requested_qty:
+                clip_reasons.append("cash_limit")
+            if max_by_position + EPS < requested_qty:
+                clip_reasons.append("position_limit")
+
+            executable_qty = min(executable_qty, max_by_cash, max_by_position)
+        else:
+            if abs(current_qty) <= EPS:
+                executable_qty = 0.0
+                clip_reasons.append("no_position_to_close")
+            elif current_qty * side >= -EPS:
+                executable_qty = 0.0
+                clip_reasons.append("close_side_mismatch")
+            else:
+                max_close_qty = abs(current_qty)
+                if max_close_qty + EPS < requested_qty:
+                    clip_reasons.append("close_qty_clipped_to_position")
+                executable_qty = min(executable_qty, max_close_qty)
+
+        if executable_qty <= EPS:
+            self.order_log_rows.append(
+                {
+                    "timestamp": timestamp,
+                    "symbol": symbol,
+                    "side": side,
+                    "requested_qty": requested_qty,
+                    "quantity": 0.0,
+                    "trade_price_in_next_hour": price,
+                    "notional": 0.0,
+                    "fee": 0.0,
+                    "position_qty_after": current_qty,
+                    "cash_after": self.cash,
+                    "order_source": order_source,
+                    "is_opening": is_opening,
+                    "execution_status": "skipped",
+                    "reason": "|".join(clip_reasons) if clip_reasons else "invalid_order",
+                }
+            )
+            return 0.0
+
+        order_notional = executable_qty * price
         order_fee_total = order_notional * self.fee_rate
 
-        remaining_qty = qty
-        opposite_lots = self.open_shorts if side == 1 else self.open_longs
-        own_lots = self.open_longs if side == 1 else self.open_shorts
-        exit_reason = "signal_execution" if order_source == "strategy" else "forced_close"
+        remaining_qty = executable_qty
+        opposite_lots = self.open_shorts_by_symbol[symbol] if side == 1 else self.open_longs_by_symbol[symbol]
+        own_lots = self.open_longs_by_symbol[symbol] if side == 1 else self.open_shorts_by_symbol[symbol]
+        exit_reason = "forced_close" if order_source == "force_close" else "signal_execution"
 
-        # Close opposite lots first (FIFO), then open new lot with residual quantity.
-        while remaining_qty > 1e-12 and opposite_lots:
+        while remaining_qty > EPS and opposite_lots:
             lot = opposite_lots[0]
             close_qty = min(remaining_qty, lot.qty)
 
-            fee_exit_alloc = order_fee_total * (close_qty / qty)
+            fee_exit_alloc = order_fee_total * (close_qty / executable_qty)
             fee_entry_alloc = lot.entry_fee * (close_qty / lot.qty)
             self._record_closed_trade(
                 lot=lot,
@@ -136,11 +202,11 @@ class Backtester:
             lot.entry_fee -= fee_entry_alloc
             remaining_qty -= close_qty
 
-            if lot.qty <= 1e-12:
+            if lot.qty <= EPS:
                 opposite_lots.pop(0)
 
-        if remaining_qty > 1e-12:
-            fee_entry_alloc = order_fee_total * (remaining_qty / qty)
+        if remaining_qty > EPS:
+            fee_entry_alloc = order_fee_total * (remaining_qty / executable_qty)
             own_lots.append(
                 OpenLot(
                     lot_id=self._new_lot_id(),
@@ -158,41 +224,134 @@ class Backtester:
         else:
             self.cash += order_notional - order_fee_total
 
-        self.position_qty += side * qty
-        if abs(self.position_qty) < 1e-12:
-            self.position_qty = 0.0
-
+        new_position_qty = current_qty + side * executable_qty
+        if abs(new_position_qty) < EPS:
+            new_position_qty = 0.0
+        self.position_qty_by_symbol[symbol] = new_position_qty
         self.total_fees_paid += order_fee_total
+
+        execution_status = "filled"
+        if executable_qty + EPS < requested_qty:
+            execution_status = "partial_fill"
 
         self.order_log_rows.append(
             {
                 "timestamp": timestamp,
                 "symbol": symbol,
                 "side": side,
-                "quantity": qty,
+                "requested_qty": requested_qty,
+                "quantity": executable_qty,
                 "trade_price_in_next_hour": price,
                 "notional": order_notional,
                 "fee": order_fee_total,
-                "position_qty_after": self.position_qty,
+                "position_qty_after": new_position_qty,
                 "cash_after": self.cash,
                 "order_source": order_source,
+                "is_opening": is_opening,
+                "execution_status": execution_status,
+                "reason": "|".join(clip_reasons),
             }
         )
+        return executable_qty
 
-    def mark_equity(self, timestamp: pd.Timestamp, close_price: float, symbol: str) -> None:
-        close_price = float(close_price)
-        position_value = self.position_qty * close_price
-        equity = self.cash + position_value
-        exposure = abs(position_value) / self.initial_capital
+    def process_signal(self, timestamp: pd.Timestamp, symbol: str, signal: int, price: float) -> None:
+        signal = int(signal)
+        if signal not in (-1, 0, 1):
+            return
+        if signal == 0:
+            return
+
+        current_qty = float(self.position_qty_by_symbol.get(symbol, 0.0))
+
+        if signal == 1:
+            if current_qty < -EPS:
+                self.execute_order(
+                    timestamp=timestamp,
+                    symbol=symbol,
+                    side=1,
+                    qty=abs(current_qty),
+                    price=price,
+                    order_source="strategy_close",
+                    is_opening=False,
+                )
+                current_qty = float(self.position_qty_by_symbol.get(symbol, 0.0))
+
+            if current_qty > EPS:
+                return
+
+            open_notional = min(self.position_limit_notional, max(self.cash, 0.0))
+            open_qty = open_notional / price if open_notional > 0.0 else 0.0
+            if open_qty > 0.0:
+                self.execute_order(
+                    timestamp=timestamp,
+                    symbol=symbol,
+                    side=1,
+                    qty=open_qty,
+                    price=price,
+                    order_source="strategy_open",
+                    is_opening=True,
+                )
+
+        if signal == -1:
+            if current_qty > EPS:
+                self.execute_order(
+                    timestamp=timestamp,
+                    symbol=symbol,
+                    side=-1,
+                    qty=abs(current_qty),
+                    price=price,
+                    order_source="strategy_close",
+                    is_opening=False,
+                )
+                current_qty = float(self.position_qty_by_symbol.get(symbol, 0.0))
+
+            if current_qty < -EPS:
+                return
+
+            open_notional = min(self.position_limit_notional, max(self.cash, 0.0))
+            open_qty = open_notional / price if open_notional > 0.0 else 0.0
+            if open_qty > 0.0:
+                self.execute_order(
+                    timestamp=timestamp,
+                    symbol=symbol,
+                    side=-1,
+                    qty=open_qty,
+                    price=price,
+                    order_source="strategy_open",
+                    is_opening=True,
+                )
+
+    def mark_equity(self, timestamp: pd.Timestamp, close_prices: dict[str, float]) -> None:
+        for symbol, close_price in close_prices.items():
+            self.last_close_by_symbol[symbol] = float(close_price)
+
+        net_position_value = 0.0
+        gross_position_value = 0.0
+        aggregate_position_qty = 0.0
+
+        for symbol, qty in self.position_qty_by_symbol.items():
+            if abs(qty) <= EPS:
+                continue
+            close_price = self.last_close_by_symbol.get(symbol)
+            if close_price is None:
+                continue
+            position_value = qty * close_price
+            net_position_value += position_value
+            gross_position_value += abs(position_value)
+            aggregate_position_qty += qty
+
+        equity = self.cash + net_position_value
+        exposure = gross_position_value / self.initial_capital
 
         self.equity_rows.append(
             {
                 "timestamp": timestamp,
-                "symbol": symbol,
-                "close_price": close_price,
+                "symbol": self.equity_symbol_label,
+                "close_price": np.nan,
                 "cash": self.cash,
-                "position_qty": self.position_qty,
-                "position_value": position_value,
+                "position_qty": aggregate_position_qty,
+                "position_value": net_position_value,
+                "gross_position_value": gross_position_value,
                 "equity": equity,
                 "realized_pnl_gross": self.realized_pnl_gross,
                 "realized_pnl_net": self.realized_pnl_net,
@@ -203,22 +362,36 @@ class Backtester:
 
 
 def build_orders(strategy_df: pd.DataFrame) -> dict[pd.Timestamp, list[dict]]:
+    required_cols = {"exec_time", "side", "symbol", "trade_price_in_next_hour"}
+    missing = required_cols.difference(strategy_df.columns)
+    if missing:
+        raise ValueError(f"Strategy data missing required columns: {sorted(missing)}")
+
     valid = strategy_df.copy()
-    valid = valid[valid["side"].isin([-1, 1])]
+    valid["side"] = valid["side"].fillna(0).astype(int)
+    valid = valid[valid["side"].isin([-1, 0, 1])]
     valid = valid[valid["exec_time"].notna()]
     valid = valid[valid["trade_price_in_next_hour"].notna()]
-    valid = valid[valid["quantity"] > 0]
+    valid = valid[valid["trade_price_in_next_hour"] > 0]
+
+    sort_cols = ["exec_time", "symbol"]
+    if "signal_time" in valid.columns:
+        sort_cols.append("signal_time")
+    valid = valid.sort_values(sort_cols).groupby(["exec_time", "symbol"], as_index=False).last()
 
     orders_by_time: dict[pd.Timestamp, list[dict]] = defaultdict(list)
     for row in valid.itertuples(index=False):
         orders_by_time[row.exec_time].append(
             {
-                "symbol": row.symbol,
-                "side": int(row.side),
-                "qty": float(row.quantity),
+                "symbol": str(row.symbol),
+                "signal": int(row.side),
                 "price": float(row.trade_price_in_next_hour),
             }
         )
+
+    for timestamp in list(orders_by_time.keys()):
+        orders_by_time[timestamp] = sorted(orders_by_time[timestamp], key=lambda x: x["symbol"])
+
     return orders_by_time
 
 
@@ -240,12 +413,12 @@ def create_figures(
 ) -> None:
     figure_dir.mkdir(parents=True, exist_ok=True)
 
-    # Use unique timestamp series for clean plotting.
     plot_df = equity_df.groupby("timestamp", as_index=False).last()
     ts = plot_df["timestamp"]
 
     marker_df = order_log_df.copy()
     if not marker_df.empty:
+        marker_df = marker_df[marker_df["quantity"] > 0]
         marker_df = marker_df.merge(
             plot_df[["timestamp", "equity", "drawdown"]],
             on="timestamp",
@@ -439,52 +612,96 @@ def run_backtest(
     figure_dir: Path,
     initial_capital: float,
     fee_rate: float,
+    position_limit_notional: float,
     force_close_at_end: bool,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     ohlc = pd.read_csv(ohlc_path, parse_dates=["datetime"])
     strategy = pd.read_csv(strategy_path, parse_dates=["signal_time", "exec_time"])
 
-    ohlc = ohlc.sort_values("datetime").reset_index(drop=True)
-    strategy = strategy.sort_values("signal_time").reset_index(drop=True)
+    required_ohlc_cols = {"datetime", "symbol", "open", "close"}
+    missing_ohlc_cols = required_ohlc_cols.difference(ohlc.columns)
+    if missing_ohlc_cols:
+        raise ValueError(f"OHLC data missing required columns: {sorted(missing_ohlc_cols)}")
+
+    ohlc = ohlc.sort_values(["datetime", "symbol"]).reset_index(drop=True)
+    strategy = strategy.sort_values(["exec_time", "symbol"]).reset_index(drop=True)
 
     if ohlc.empty:
         raise ValueError("OHLC data is empty.")
     if strategy.empty:
         raise ValueError("Strategy data is empty.")
 
-    symbol = str(ohlc.loc[0, "symbol"])
-    orders_by_time = build_orders(strategy)
-    bt = Backtester(initial_capital=initial_capital, fee_rate=fee_rate)
-
-    for bar in ohlc.itertuples(index=False):
-        timestamp = bar.datetime
-        if timestamp in orders_by_time:
-            for od in orders_by_time[timestamp]:
-                bt.execute_order(
-                    timestamp=timestamp,
-                    symbol=od["symbol"],
-                    side=od["side"],
-                    qty=od["qty"],
-                    price=od["price"],
-                    order_source="strategy",
-                )
-        bt.mark_equity(timestamp=timestamp, close_price=bar.close, symbol=symbol)
-
-    if force_close_at_end and abs(bt.position_qty) > 1e-12:
-        last_ts = ohlc.iloc[-1]["datetime"]
-        last_symbol = str(ohlc.iloc[-1]["symbol"])
-        last_close = float(ohlc.iloc[-1]["close"])
-        close_side = -1 if bt.position_qty > 0 else 1
-        close_qty = abs(bt.position_qty)
-        bt.execute_order(
-            timestamp=last_ts,
-            symbol=last_symbol,
-            side=close_side,
-            qty=close_qty,
-            price=last_close,
-            order_source="force_close",
+    ohlc_symbols = sorted(ohlc["symbol"].astype(str).unique().tolist())
+    if len(ohlc_symbols) != 1:
+        raise ValueError(
+            f"Single-symbol mode only. OHLC contains {len(ohlc_symbols)} symbols: {ohlc_symbols}"
         )
-        bt.mark_equity(timestamp=last_ts, close_price=last_close, symbol=last_symbol)
+
+    strategy_symbols = sorted(strategy["symbol"].dropna().astype(str).unique().tolist())
+    if len(strategy_symbols) != 1:
+        raise ValueError(
+            f"Single-symbol mode only. Strategy contains {len(strategy_symbols)} symbols: {strategy_symbols}"
+        )
+    if strategy_symbols[0] != ohlc_symbols[0]:
+        raise ValueError(
+            f"OHLC symbol {ohlc_symbols[0]} does not match strategy symbol {strategy_symbols[0]}."
+        )
+
+    output_tag = ohlc_symbols[0].lower()
+    figure_tag = ohlc_symbols[0]
+
+    close_by_time: dict[pd.Timestamp, dict[str, float]] = defaultdict(dict)
+    for bar in ohlc.itertuples(index=False):
+        close_by_time[bar.datetime][str(bar.symbol)] = float(bar.close)
+
+    orders_by_time = build_orders(strategy)
+
+    for timestamp, orders in orders_by_time.items():
+        if timestamp not in close_by_time:
+            raise ValueError(f"Order exec_time {timestamp} does not exist in OHLC timeline.")
+        for od in orders:
+            if od["symbol"] not in close_by_time[timestamp]:
+                raise ValueError(
+                    f"Order symbol {od['symbol']} at {timestamp} missing matching OHLC close for valuation."
+                )
+
+    bt = Backtester(
+        initial_capital=initial_capital,
+        fee_rate=fee_rate,
+        position_limit_notional=position_limit_notional,
+        equity_symbol_label=figure_tag,
+    )
+
+    timeline = sorted(close_by_time.keys())
+    for timestamp in timeline:
+        for od in orders_by_time.get(timestamp, []):
+            bt.process_signal(
+                timestamp=timestamp,
+                symbol=od["symbol"],
+                signal=od["signal"],
+                price=od["price"],
+            )
+        bt.mark_equity(timestamp=timestamp, close_prices=close_by_time[timestamp])
+
+    if force_close_at_end:
+        last_ts = timeline[-1]
+        for symbol, qty in sorted(bt.position_qty_by_symbol.items()):
+            if abs(qty) <= EPS:
+                continue
+            last_close = bt.last_close_by_symbol.get(symbol)
+            if last_close is None:
+                continue
+            close_side = -1 if qty > 0 else 1
+            bt.execute_order(
+                timestamp=last_ts,
+                symbol=symbol,
+                side=close_side,
+                qty=abs(qty),
+                price=last_close,
+                order_source="force_close",
+                is_opening=False,
+            )
+        bt.mark_equity(timestamp=last_ts, close_prices=close_by_time[last_ts])
 
     trade_log = pd.DataFrame(bt.trade_log_rows)
     order_log = pd.DataFrame(bt.order_log_rows)
@@ -492,9 +709,9 @@ def run_backtest(
     equity_curve = finalize_equity_curve(equity_curve)
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    trade_log_path = output_dir / f"trade_log_{symbol.lower()}.csv"
-    order_log_path = output_dir / f"order_executions_{symbol.lower()}.csv"
-    equity_path = output_dir / f"equity_curve_{symbol.lower()}.csv"
+    trade_log_path = output_dir / f"trade_log_{output_tag}.csv"
+    order_log_path = output_dir / f"order_executions_{output_tag}.csv"
+    equity_path = output_dir / f"equity_curve_{output_tag}.csv"
 
     if trade_log.empty:
         trade_log = pd.DataFrame(
@@ -528,7 +745,7 @@ def run_backtest(
         order_log_df=order_log,
         trade_log_df=trade_log,
         figure_dir=figure_dir,
-        symbol=symbol,
+        symbol=figure_tag,
     )
     return trade_log, order_log, equity_curve
 
@@ -547,6 +764,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--initial-capital", type=float, default=10000.0)
     parser.add_argument("--fee-rate", type=float, default=0.0002)
+    parser.add_argument("--position-limit-notional", type=float, default=1000.0)
     parser.add_argument(
         "--force-close-at-end",
         action=argparse.BooleanOptionalAction,
@@ -575,6 +793,7 @@ def main() -> None:
         figure_dir=Path(args.figure_dir),
         initial_capital=args.initial_capital,
         fee_rate=args.fee_rate,
+        position_limit_notional=args.position_limit_notional,
         force_close_at_end=args.force_close_at_end,
     )
 

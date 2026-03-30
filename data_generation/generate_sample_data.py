@@ -69,9 +69,8 @@ def generate_strategy_data(
     )
     raw_signal = pd.Series(raw_signal, index=df.index).where(df["ma_long"].notna(), 0).astype(int)
 
-    # Use signal change as order side to avoid redundant same-direction trades every bar.
-    side = raw_signal.diff().fillna(0)
-    side = np.sign(side).astype(int)
+    # Signal side is the target direction itself: +1 long, -1 short, 0 hold.
+    side = raw_signal.astype(int)
 
     exec_time = df["datetime"].shift(-1)
     trade_price_in_next_hour = np.round(df["open"].shift(-1), 2)
@@ -107,6 +106,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Generate hourly OHLC and MA-based strategy data.")
     parser.add_argument("--n-points", type=int, default=500)
     parser.add_argument("--symbol", type=str, default="BTC")
+    parser.add_argument(
+        "--symbols",
+        type=str,
+        default="",
+        help="Optional comma-separated symbols, e.g. BTC,ETH,SOL. If set, overrides --symbol.",
+    )
     parser.add_argument("--start", type=str, default="2024-01-01 00:00:00")
     parser.add_argument("--seed", type=int, default=5530)
     parser.add_argument("--position-limit-notional", type=float, default=1000.0)
@@ -120,22 +125,50 @@ def main() -> None:
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    ohlc = generate_ohlc(
-        n_points=args.n_points,
-        symbol=args.symbol,
-        start=args.start,
-        seed=args.seed,
-    )
-    strategy = generate_strategy_data(
-        ohlc=ohlc,
-        symbol=args.symbol,
-        ma_short=10,
-        ma_long=30,
-        position_limit_notional=args.position_limit_notional,
+    if args.symbols.strip():
+        symbol_list = [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
+    else:
+        symbol_list = [args.symbol.strip().upper()]
+
+    if not symbol_list:
+        raise ValueError("No valid symbols provided.")
+
+    ohlc_frames: list[pd.DataFrame] = []
+    strategy_frames: list[pd.DataFrame] = []
+
+    for i, symbol in enumerate(symbol_list):
+        start_price = 42000.0 * (1.0 + 0.35 * i)
+        ohlc_i = generate_ohlc(
+            n_points=args.n_points,
+            symbol=symbol,
+            start=args.start,
+            start_price=start_price,
+            seed=args.seed + i * 101,
+        )
+        strategy_i = generate_strategy_data(
+            ohlc=ohlc_i,
+            symbol=symbol,
+            ma_short=10,
+            ma_long=30,
+            position_limit_notional=args.position_limit_notional,
+        )
+        ohlc_frames.append(ohlc_i)
+        strategy_frames.append(strategy_i)
+
+    ohlc = pd.concat(ohlc_frames, ignore_index=True).sort_values(["datetime", "symbol"]).reset_index(drop=True)
+    strategy = (
+        pd.concat(strategy_frames, ignore_index=True)
+        .sort_values(["signal_time", "symbol"])
+        .reset_index(drop=True)
     )
 
-    ohlc_path = out_dir / f"ohlc_hourly_{args.symbol.lower()}.csv"
-    strategy_path = out_dir / f"strategy_trades_{args.symbol.lower()}.csv"
+    if len(symbol_list) == 1:
+        suffix = symbol_list[0].lower()
+    else:
+        suffix = "multi"
+
+    ohlc_path = out_dir / f"ohlc_hourly_{suffix}.csv"
+    strategy_path = out_dir / f"strategy_trades_{suffix}.csv"
 
     ohlc.to_csv(ohlc_path, index=False)
     strategy.to_csv(strategy_path, index=False)

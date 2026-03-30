@@ -11,6 +11,7 @@ def calculate_metrics(
     equity_path: Path,
     trade_log_path: Path,
     output_dir: Path,
+    initial_capital: float,
 ) -> tuple[pd.DataFrame, float]:
     if not equity_path.exists():
         raise FileNotFoundError(f"Equity curve file not found: {equity_path}")
@@ -27,7 +28,7 @@ def calculate_metrics(
     equity = equity.sort_values("timestamp").groupby("timestamp", as_index=False).last()
 
     symbol = str(equity.loc[0, "symbol"]) if "symbol" in equity.columns else "UNKNOWN"
-    initial_capital = float(equity.loc[0, "equity"])
+    initial_capital = float(initial_capital)
     final_equity = float(equity.loc[equity.index[-1], "equity"])
     total_profit = final_equity - initial_capital
 
@@ -92,6 +93,7 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default=str(Path("data") / "total_metircs"),
     )
+    parser.add_argument("--initial-capital", type=float, default=10000.0)
     return parser.parse_args()
 
 
@@ -101,6 +103,7 @@ def main() -> None:
         equity_path=Path(args.equity_path),
         trade_log_path=Path(args.trade_log_path),
         output_dir=Path(args.output_dir),
+        initial_capital=args.initial_capital,
     )
     row = summary.iloc[0]
     print(f"Symbol: {row['symbol']}")
